@@ -971,15 +971,24 @@
 
             if (key === 'orders' || key === 'expenses') {
                 if (isInitialLoad) {
-                    return Promise.reject(new Error('Data Cloud masih dimuat. Coba lagi setelah sinkronisasi selesai.'));
+                    return Promise.resolve({
+                        ok: false,
+                        error: new Error('Data Cloud masih dimuat. Coba lagi setelah sinkronisasi selesai.')
+                    });
                 }
-                return syncCollectionV2(key, dataObj);
+
+                return syncCollectionV2(key, dataObj)
+                    .then(() => ({ ok: true }))
+                    .catch(error => {
+                        console.error('[CloudSync] Gagal menyimpan data:', key, error);
+                        return { ok: false, error };
+                    });
             }
 
-            return db.ref('pos_data/' + key).set(dataObj).catch(error => {
+            return db.ref('pos_data/' + key).set(dataObj).then(() => ({ ok: true })).catch(error => {
                 console.error('[CloudSync] Gagal menyimpan data:', key, error);
                 showToast('Data tersimpan lokal, Cloud tertunda: ' + (error.code || error.message || 'unknown'), 'warning');
-                throw error;
+                return { ok: false, error };
             });
         }
 
@@ -1230,7 +1239,10 @@
             if (isPageActive('revenue')) renderRevenue();
 
             try {
-                await syncToCloud('expenses', expenses);
+                const syncResult = await syncToCloud('expenses', expenses);
+                if (!syncResult || syncResult.ok !== true) {
+                    throw (syncResult && syncResult.error) || new Error('Sinkronisasi Cloud gagal.');
+                }
                 showToast(id ? 'Pengeluaran berhasil diperbarui dan disinkronkan.' : 'Pengeluaran berhasil dicatat dan disinkronkan.', 'success');
                 cancelEditExpense();
             } catch (error) {
