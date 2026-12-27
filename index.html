@@ -963,7 +963,19 @@
                 ordersV2ListenerStarted = true;
                 db.ref(ORDERS_V2_PATH).on('value', snapshot => { applyV2Orders(snapshot.val()); knownOrderIds.clear(); orders.forEach(o => knownOrderIds.add(o.id)); isInitialLoad = false; document.getElementById('syncDataStatus').innerText = '✅ Synced'; }, error => { document.getElementById('syncDataStatus').innerText = '⚠️ Local'; isInitialLoad = false; });
             }
-            if (!expensesV2ListenerStarted) { expensesV2ListenerStarted = true; db.ref(EXPENSES_V2_PATH).on('value', snapshot => { applyV2Expenses(snapshot.val()); }, error => {}); }
+            if (!expensesV2ListenerStarted) {
+                expensesV2ListenerStarted = true;
+                db.ref(EXPENSES_V2_PATH).on('value', snapshot => {
+                    applyV2Expenses(snapshot.val());
+                    document.getElementById('syncDataStatus').innerText = '✅ Synced';
+                }, error => {
+                    expensesV2ListenerStarted = false;
+                    const reason = error && (error.code || error.message) ? (error.code || error.message) : 'Kesalahan tidak diketahui';
+                    console.error('[ExpenseListener] Gagal membaca Firebase:', error);
+                    document.getElementById('syncDataStatus').innerText = '⚠️ Pengeluaran lokal';
+                    showToast('Gagal memuat pengeluaran dari Cloud: ' + reason, 'error');
+                });
+            }
         }
 
         function syncToCloud(key, dataObj) {
