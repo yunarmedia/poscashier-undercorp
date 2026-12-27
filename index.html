@@ -851,31 +851,61 @@
         function normalizeCloudRecord(record) { if (!record || typeof record !== 'object') return null; const copy = JSON.parse(JSON.stringify(record)); copy.id = String(copy.id ?? ''); if (!copy.id) return null; if (!copy.updatedAt) copy.updatedAt = Number(copy.createdAt) || Date.now(); return copy; }
 
         async function upsertRecordV2(collection, record, revisionMap) {
-            const normalized = normalizeCloudRecord(record); if (!normalized) return false;
-            const id = String(normalized.id); const revision = getRecordRevision(normalized); const knownRevision = revisionMap.get(id) || 0;
+            const normalized = normalizeCloudRecord(record);
+            if (!normalized) throw new Error('Record pengeluaran/order tidak valid.');
+
+            const id = String(normalized.id);
+            const revision = getRecordRevision(normalized);
+            const knownRevision = revisionMap.get(id) || 0;
             if (revision <= knownRevision) return true;
+
             const path = collection === 'orders' ? ORDERS_V2_PATH : EXPENSES_V2_PATH;
             const ref = db.ref(path + '/' + encodeFirebaseKey(id));
+
             try {
                 const result = await ref.transaction(current => {
-                    if (!current || typeof current !== 'object') return { ...normalized, _deleted: false };
+                    if (!current || typeof current !== 'object') {
+                        return { ...normalized, _deleted: false };
+                    }
+
                     const currentRevision = getRecordRevision(current);
                     if (current._deleted === true && currentRevision >= revision) return current;
                     if (currentRevision > revision) return current;
+
                     return { ...normalized, _deleted: false };
                 });
-                if (result.committed) {
-                    const saved = result.snapshot.val(); const savedRevision = getRecordRevision(saved); revisionMap.set(id, savedRevision);
-                    return saved && saved._deleted !== true;
+
+                if (!result.committed) {
+                    throw new Error('Firebase menolak penyimpanan record (transaction tidak committed).');
                 }
-            } catch (error) {}
-            return false;
+
+                const saved = result.snapshot.val();
+                const savedRevision = getRecordRevision(saved);
+                revisionMap.set(id, savedRevision);
+
+                if (!saved || saved._deleted === true) {
+                    throw new Error('Record tidak tersimpan karena tertimpa revision yang lebih baru.');
+                }
+
+                return true;
+            } catch (error) {
+                console.error('[CloudSync] Gagal menyimpan record:', { collection, id, error });
+                throw error;
+            }
         }
 
         async function syncCollectionV2(collection, dataObj) {
-            const records = forceArray(dataObj); const revisionMap = collection === 'orders' ? lastSyncedOrderRevision : lastSyncedExpenseRevision;
-            const pending = records.map(normalizeCloudRecord).filter(Boolean).filter(record => getRecordRevision(record) > (revisionMap.get(String(record.id)) || 0));
-            for (let i = 0; i < pending.length; i += 10) { const batch = pending.slice(i, i + 10); await Promise.all(batch.map(record => upsertRecordV2(collection, record, revisionMap))); }
+            const records = forceArray(dataObj);
+            const revisionMap = collection === 'orders' ? lastSyncedOrderRevision : lastSyncedExpenseRevision;
+            const pending = records
+                .map(normalizeCloudRecord)
+                .filter(Boolean)
+                .filter(record => getRecordRevision(record) > (revisionMap.get(String(record.id)) || 0));
+
+            for (let i = 0; i < pending.length; i += 10) {
+                const batch = pending.slice(i, i + 10);
+                await Promise.all(batch.map(record => upsertRecordV2(collection, record, revisionMap)));
+            }
         }
 
         async function migrateLegacyCollection(collection, legacyData) {
@@ -885,11 +915,25 @@
         }
 
         async function migrateLegacyDataOnce() {
-            if (dataMigrationStarted) return; dataMigrationStarted = true;
+            if (dataMigrationStarted) return;
+            dataMigrationStarted = true;
+
             try {
-                const [ordersSnap, expensesSnap] = await Promise.all([ db.ref('pos_data/orders').once('value'), db.ref('pos_data/expenses').once('value') ]);
-                await Promise.all([ migrateLegacyCollection('orders', ordersSnap.val()), migrateLegacyCollection('expenses', expensesSnap.val()) ]);
-            } catch (error) {}
+                const [ordersSnap, expensesSnap] = await Promise.all([
+                    db.ref('pos_data/orders').once('value'),
+                    db.ref('pos_data/expenses').once('value')
+                ]);
+
+                await Promise.all([
+                    migrateLegacyCollection('orders', ordersSnap.val()),
+                    migrateLegacyCollection('expenses', expensesSnap.val())
+                ]);
+            } catch (error) {
+                // Izinkan percobaan ulang setelah kegagalan jaringan/permission.
+                dataMigrationStarted = false;
+                console.error('[Migration] Gagal memigrasikan data legacy:', error);
+                throw error;
+            }
         }
 
         function applyV2Orders(data) {
@@ -924,19 +968,68 @@
 
         function syncToCloud(key, dataObj) {
             persistLocalData(key, dataObj);
-            if (key === 'orders' || key === 'expenses') { if (isInitialLoad) return; syncCollectionV2(key, dataObj).catch(error => {}); return; }
-            setTimeout(() => { db.ref('pos_data/' + key).set(dataObj).catch(err => { showToast('Data tersimpan lokal, Cloud tertunda.', 'warning'); }); }, 50);
+
+            if (key === 'orders' || key === 'expenses') {
+                if (isInitialLoad) {
+                    return Promise.reject(new Error('Data Cloud masih dimuat. Coba lagi setelah sinkronisasi selesai.'));
+                }
+                return syncCollectionV2(key, dataObj);
+            }
+
+            return db.ref('pos_data/' + key).set(dataObj).catch(error => {
+                console.error('[CloudSync] Gagal menyimpan data:', key, error);
+                showToast('Data tersimpan lokal, Cloud tertunda: ' + (error.code || error.message || 'unknown'), 'warning');
+                throw error;
+            });
         }
 
         async function deleteRecordFromCloud(key, id) {
-            const targetId = String(id); const collection = key === 'orders' ? ORDERS_V2_PATH : EXPENSES_V2_PATH; const revision = Date.now(); const ref = db.ref(collection + '/' + encodeFirebaseKey(targetId));
+            if (key !== 'orders' && key !== 'expenses') {
+                throw new Error('Jenis data tidak didukung untuk penghapusan.');
+            }
+
+            const targetId = String(id);
+            if (!targetId || targetId === 'undefined' || targetId === 'null') {
+                throw new Error('ID record tidak valid.');
+            }
+
+            const collection = key === 'orders' ? ORDERS_V2_PATH : EXPENSES_V2_PATH;
+            const revisionMap = key === 'orders' ? lastSyncedOrderRevision : lastSyncedExpenseRevision;
+            const ref = db.ref(collection + '/' + encodeFirebaseKey(targetId));
+            let committedRevision = 0;
+
             try {
-                const result = await ref.transaction(current => { const currentRevision = getRecordRevision(current); if (current && currentRevision > revision) return current; return { id: targetId, updatedAt: revision, createdAt: current && current.createdAt ? current.createdAt : revision, _deleted: true }; });
-                if (!result.committed) throw new Error('Delete transaction tidak committed');
-                if (key === 'orders') { orders = orders.filter(record => String(record.id) !== targetId); lastSyncedOrderRevision.set(targetId, revision); persistLocalData('orders', orders); } 
-                else if (key === 'expenses') { expenses = expenses.filter(record => String(record.id) !== targetId); lastSyncedExpenseRevision.set(targetId, revision); persistLocalData('expenses', expenses); }
-                return forceArray(result.snapshot.val());
-            } catch (error) { throw error; }
+                const result = await ref.transaction(current => {
+                    // Revision dibuat monotonik agar timestamp perangkat yang mundur
+                    // tidak menyebabkan penghapusan ditolak oleh record lama.
+                    committedRevision = Math.max(Date.now(), getRecordRevision(current) + 1);
+                    return {
+                        id: targetId,
+                        updatedAt: committedRevision,
+                        createdAt: current && current.createdAt ? current.createdAt : committedRevision,
+                        _deleted: true
+                    };
+                });
+
+                if (!result.committed) {
+                    throw new Error('Firebase menolak penghapusan (transaction tidak committed).');
+                }
+
+                revisionMap.set(targetId, getRecordRevision(result.snapshot.val()));
+
+                if (key === 'orders') {
+                    orders = orders.filter(record => String(record.id) !== targetId);
+                    persistLocalData('orders', orders);
+                } else {
+                    expenses = expenses.filter(record => String(record.id) !== targetId);
+                    persistLocalData('expenses', expenses);
+                }
+
+                return result.snapshot.val();
+            } catch (error) {
+                console.error('[CloudDelete] Gagal menghapus record:', { collection, id: targetId, error });
+                throw error;
+            }
         }
 
         function fetchPosDataFromFirebase() {
@@ -1073,24 +1166,80 @@
             }
         }
 
-        function addExpense() {
-            if (isInitialLoad) { showToast("⏳ TUNGGU! Sistem sedang menarik data dari Cloud...", "warning"); return; }
-            let id = document.getElementById('expenseId').value; let payment = document.getElementById('expensePayment').value; let category = document.getElementById('expenseCategory').value;
-            let name = document.getElementById('expenseName').value; let amount = document.getElementById('expenseAmount').value; let photo = document.getElementById('expensePhotoBase64').value; 
-            
-            if(!payment || !category || !name || !amount) { showToast("Lengkapi form pengeluaran!", "error"); return; }
-            let inputDate = getSelectedDate(); 
+        async function addExpense() {
+            if (isInitialLoad) {
+                showToast('Tunggu sampai sinkronisasi Cloud selesai.', 'warning');
+                return;
+            }
 
-            if(id) {
-                let idx = expenses.findIndex(x => x.id == id);
-                if(idx !== -1) { expenses[idx].payment = payment; expenses[idx].category = category; expenses[idx].name = name; expenses[idx].amount = parseInt(amount); expenses[idx].date = inputDate; expenses[idx].updatedAt = Date.now(); if (photo !== "") expenses[idx].photo = photo; }
-                showToast("Pengeluaran berhasil di-update!", "success");
+            const id = document.getElementById('expenseId').value;
+            const payment = document.getElementById('expensePayment').value;
+            const category = document.getElementById('expenseCategory').value;
+            const name = document.getElementById('expenseName').value.trim();
+            const amountInput = document.getElementById('expenseAmount').value;
+            const photo = document.getElementById('expensePhotoBase64').value;
+
+            if (!payment || !category || !name || !amountInput) {
+                showToast('Lengkapi form pengeluaran!', 'error');
+                return;
+            }
+
+            const amount = getSafeAmount(amountInput);
+            if (amount <= 0) {
+                showToast('Nominal pengeluaran harus lebih besar dari 0.', 'error');
+                return;
+            }
+
+            const inputDate = getSelectedDate();
+            let existingRecord = null;
+
+            if (id) {
+                existingRecord = expenses.find(record => String(record.id) === String(id));
+                if (!existingRecord) {
+                    showToast('Pengeluaran yang akan diubah tidak ditemukan.', 'error');
+                    return;
+                }
+
+                Object.assign(existingRecord, {
+                    payment,
+                    category,
+                    name,
+                    amount,
+                    date: inputDate,
+                    updatedAt: Date.now()
+                });
+                if (photo !== '') existingRecord.photo = photo;
             } else {
                 const createdAt = Date.now();
-                expenses.push({ id: createdAt, payment: payment, category: category, name: name, amount: getSafeAmount(amount), date: inputDate, createdAt: createdAt, updatedAt: createdAt, photo: photo });
-                showToast("Pengeluaran baru dicatat!", "success");
+                expenses.push({
+                    id: createdAt,
+                    payment,
+                    category,
+                    name,
+                    amount,
+                    date: inputDate,
+                    createdAt,
+                    updatedAt: createdAt,
+                    photo
+                });
             }
-            syncToCloud('expenses', expenses); cancelEditExpense(); if (isPageActive('expenses')) renderExpenses(); if (isPageActive('revenue')) renderRevenue(); 
+
+            // Persist lokal lebih dulu agar input tidak hilang saat jaringan bermasalah.
+            persistLocalData('expenses', expenses);
+            if (isPageActive('expenses')) renderExpenses();
+            if (isPageActive('revenue')) renderRevenue();
+
+            try {
+                await syncToCloud('expenses', expenses);
+                showToast(id ? 'Pengeluaran berhasil diperbarui dan disinkronkan.' : 'Pengeluaran berhasil dicatat dan disinkronkan.', 'success');
+                cancelEditExpense();
+            } catch (error) {
+                console.error('[ExpenseSave] Gagal sinkronisasi:', error);
+                const reason = error && (error.code || error.message)
+                    ? (error.code || error.message)
+                    : 'Kesalahan tidak diketahui';
+                showToast('Tersimpan di perangkat, tetapi Cloud gagal: ' + reason, 'warning');
+            }
         }
 
         function editExpense(id) {
@@ -1110,10 +1259,21 @@
             document.getElementById('btnSaveExpense').innerText = "SIMPAN PENGELUARAN"; document.getElementById('btnCancelExpense').style.display = "none";
         }
         
-        async function deleteExpense(id) { 
+        async function deleteExpense(id) {
             if (!confirm("Hapus catatan ini?")) return;
-            try { await deleteRecordFromCloud('expenses', id); if (isPageActive('expenses')) renderExpenses(); if (isPageActive('revenue')) renderRevenue(); showToast("Dihapus", "success"); } 
-            catch (err) { showToast("Gagal menghapus pengeluaran dari Cloud!", "error"); }
+
+            try {
+                await deleteRecordFromCloud('expenses', id);
+                if (isPageActive('expenses')) renderExpenses();
+                if (isPageActive('revenue')) renderRevenue();
+                showToast('Pengeluaran berhasil dihapus.', 'success');
+            } catch (error) {
+                console.error('[ExpenseDelete] Gagal menghapus:', error);
+                const reason = error && (error.code || error.message)
+                    ? (error.code || error.message)
+                    : 'Kesalahan tidak diketahui';
+                showToast('Gagal menghapus pengeluaran: ' + reason, 'error');
+            }
         }
         
         function renderExpenses() {
